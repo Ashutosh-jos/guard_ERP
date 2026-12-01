@@ -1,0 +1,53 @@
+<USER_REQUEST>
+Load our real company data from `backend/data/Review-Uniform Stock & Side wise Report 26-27.xlsx` into the Uniform ERP, normalize all items with proper **Size Variants**, add `Uniform vs Other Charges` support, and build the **Monthly Opening/Closing Stock** and **Executive Summary** reports.
+
+### 1. Schema & Business Logic Upgrades (`backend/app/models.py`)
+- Update `guard_issues`:
+  - Add `uniform_amount DECIMAL(10,2) DEFAULT 0.00`, `other_charges DECIMAL(10,2) DEFAULT 0.00` (so `total_amount = uniform_amount + other_charges`, matching real branch packages like Ahmedabad ₹8,000 = ₹2,585 Uniform + ₹5,415 Other, Indore ₹3,000 = ₹2,585 + ₹415, Raipur ₹6,000 = ₹3,660 + ₹2,340, Pune ₹5,000 = ₹2,010 + ₹2,990).
+  - Add `guard_status ENUM('ACTIVE', 'LEFT_LOSS', 'UNIFORM_RETURNED', 'REJOINING', 'UNIFORM_NOT_ISSUED') DEFAULT 'ACTIVE'`.
+- Ensure `master_inventory` supports clean **Size Variants**:
+  - Shirts / Jackets / Sweaters / T-Shirts / Ceremonial / Fireman (`38`, `40`, `42`, `44`, `46`, plus `Unassigned` for legacy opening stock migration)
+  - Trousers (`30`, `32`, `34`, `36`, `38`, `40`, plus `Unassigned`)
+  - Shoes / Gum Boots (`6`, `7`, `8`, `9`, `10`, `11`, plus `Unassigned`)
+  - Free-size items (`Belt`, `Cap`, `Lanyard`, `New Lanyard SG`, `ID Card`, `ID Card Cover`, `New ID Card`, `Enrollment Form`, `Shoulder Mono`, `Star Bright`, `Whistle`, `Rain Wear ST`, `Umbrella`, `Khadi Saree`, `Lady SG Cloth / Salwar Suit`) -> Size: `Free`.
+
+### 2. Real Data Importer Script (`backend/app/import_real_data.py`)
+Write an idempotent Python script using `openpyxl` that reads `backend/data/Review-Uniform Stock & Side wise Report 26-27.xlsx` and populates the database cleanly:
+1. **Normalize Spelling Duplicates** across all 12 branch sheets before inserting into `master_inventory` (e.g., `Cape` -> `Cap`, `ceremonial dress` -> `Ceremonial Dress`, `Shoulde Mono` -> `Shoulder Mono`, `Swetor` -> `Sweater`, `SKY BLUE SHRIT` -> `Sky Blue Shirt`, `Laddy Safety Shoes` / `Lady Safety shoes` / `Lady SG Shoes` -> `Lady Safety Shoes`, `lady shose` / `Lady shoes` / `Hk Laddy Shoes` -> `Lady Shoes`, `Hk Laddy Shalwar shuit` / `HK SALWAR SUIT` -> `HK Salwar Suit`, `Salwar Suit With Dupptta` / `Salwar Suit With Dupptta Cloth` -> `Salwar Suit With Dupatta`). Ignore non-item summary rows (`Cash& UPI Received Amt`, `Salary Deduction Amount`, `Balance Amt`, `New Joining`, numeric garbage rows).
+2. **Upsert All 12 Real Branches** with their exact States and Incharges:
+   - MP: `Indore`, `Pithampur`, `Bhopal`, `Gwalior`, `Jabalpur`
+   - Gujarat: `Ahmedabad`, `Ankleshwar`
+   - Chhattisgarh: `Raipur`
+   - Rajasthan: `Jaipur`
+   - Delhi: `Delhi NCR`
+   - Uttar Pradesh: `Lucknow`
+   - Maharashtra: `Pune`
+   Auto-create `BRANCH_MANAGER` logins (`<branch_slug>@balajigrup.com` / `Balaji@123`).
+3. **Seed Master Inventory + Branch-Specific Rate Rules (`item_price_rules`):**
+   - Create all size variants in `master_inventory` with base rates.
+   - Where a branch has a different rate in Excel (e.g., `Ankleshwar` Safari Shirt ₹575 & Safari Trouser ₹500, `Bhopal` HK Shirt ₹575, `Gwalior` T-Shirt ₹350, `Lady SG Shirt Cloth` ₹800/₹850/₹860), automatically insert into `item_price_rules`.
+4. **Load July 2026 Closing Stock as Live `branch_inventory` Opening Stock:**
+   - For Free-size items -> load directly into size `Free`.
+   - For Sized wearables (Shirts, Trousers, Shoes, Jackets, etc.) -> load Excel's combined closing qty into that item's `Unassigned` size row so zero stock is lost while keeping all real size rows (`38..46`, `30..40`, `6..11`) ready for size-wise dispatch and splitting.
+5. **Import All 12 Working Sheets (`Apr-26` to `Jul-26`, ~1,793 guard rows):**
+   - Import into `guard_issues` (`is_legacy_import=True`, capturing `ticket_no`, `guard_name`, `site_name`, `uniform_amount`, `other_charges`, `total_amount`, `cash_paid_now`, `payment_mode`, `guard_status`, `remarks`) and `salary_deductions` (recording actual monthly deductions from Apr/May/Jun/Jul columns). Do NOT overwrite physical opening stock or create fake cash liabilities.
+
+### 3. New APIs & Frontend Upgrades
+1. **1-Click "Split Unassigned Stock into Sizes" (`POST /api/inventory/branch/split-size`):**
+   - Inside `Branch Stock` / `Master Inventory` UI, whenever a branch has stock in size `Unassigned` (from legacy Excel), show an amber badge + **"Split into Sizes"** modal where the Branch Manager or HO Admin can distribute the total (e.g., 71 Shirts -> 15×38, 25×40, 20×42, 11×44) in one atomic transaction.
+2. **Guard Issue UI (`GuardIssue.jsx`):**
+   - Show separate inputs for **Uniform Items Total (auto-calculated from selected sizes)** + **Other / Registration Charges (₹)** = **Grand Deduction Total (₹)**, plus status options (`Active`, `Rejoining`, `Uniform Returned`, `Left / Loss`).
+3. **New Page: `ExecutiveReports.jsx` (Add to Sidebar as "Stock & Recovery Reports"):**
+   - **Tab 1 — Monthly Opening & Closing Stock Report:** Select Branch & Month -> exact table showing `Item Name | Size | Rate | Opening | Received | Distributed | Closing | Closing Stock Value (₹)` with 1-click Excel export.
+   - **Tab 2 — HO Executive Summary (like `Month Summary` & `SUMMARY` sheets):** Branch-wise & Month-wise KPIs showing `Joining | Total Sales | FOC | Left/Loss | 1st/2nd/3rd/4th Installment Received | Pending Balance | Incharge Name` with Excel export.
+
+### 4. Execution
+Run `python -m app.import_real_data` against the database, print a clear verification summary (branches count, items & size variants count, total opening stock units imported, total guard working records imported), update `PRD.md`, and verify both backend and frontend run cleanly.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-24T11:21:47+05:30.
+
+The user's current state is as follows:
+Other open documents:
+- e:\balaji\guardbyatulsir\PRD.md (LANGUAGE_UNSPECIFIED)
+</ADDITIONAL_METADATA>
